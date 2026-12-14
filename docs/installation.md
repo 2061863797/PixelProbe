@@ -1,7 +1,7 @@
 # 安装与接入
 
 正式发行只提供 Python wheel 和源码包，不发布包含 PyAV、FFmpeg、OpenCV、C2PA 等第三方原生库的
-独立程序。下文命令中的 `v2.1.1` 是当前版本标签，升级时换成新标签即可。
+独立程序。下文命令中的 `v2.1.2` 是当前版本标签，升级时换成新标签即可。
 
 | 你要做什么 | 推荐方式 |
 |---|---|
@@ -67,7 +67,7 @@ Codex 插件的服务名特意用 `pixelprobe-plugin`，因为同名时手动配
       "command": "uvx",
       "args": [
         "--python", "3.12",
-        "--from", "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.1",
+        "--from", "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.2",
         "pixelprobe-mcp"
       ],
       "env": {"PIXELPROBE_MCP_ROOTS": "C:/Media"}
@@ -83,7 +83,7 @@ Codex 插件的服务名特意用 `pixelprobe-plugin`，因为同名时手动配
 连接客户端前可先用同一 `--from` 预热环境：
 
 ```bash
-uvx --python 3.12 --from "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.1" pixelprobe --version
+uvx --python 3.12 --from "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.2" pixelprobe --version
 ```
 
 预热成功只说明环境能启动，仍须在客户端里实际调用一次确认 MCP 连接正常。
@@ -93,7 +93,7 @@ uvx --python 3.12 --from "pixelprobe[mcp,flow,storage,evidence] @ git+https://gi
 需要 Python 3.11 或更高版本。固定到发布标签安装全部能力：
 
 ```bash
-python -m pip install "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.1"
+python -m pip install "pixelprobe[mcp,flow,storage,evidence] @ git+https://github.com/2061863797/PixelProbe.git@v2.1.2"
 pixelprobe --version
 ```
 

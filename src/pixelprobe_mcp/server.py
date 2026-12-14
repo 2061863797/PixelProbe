@@ -495,8 +495,7 @@ async def pixelprobe_job(
         payload = manager.get(job_id)
         record = payload.public() if isinstance(payload, Job) else payload
         if isinstance(data, dict) and record.get("operation") == "capability":
-            source = payload.payload if isinstance(payload, Job) else {}
-            _remember_refs(source.get("media_path"), data.get("refs"))
+            _remember_refs(manager.result_media(job_id), data.get("refs"))
     return _tool_result(result, images)
 
 

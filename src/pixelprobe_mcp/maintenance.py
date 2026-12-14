@@ -197,6 +197,7 @@ def maintain(manager, *, dry_run: bool = True) -> dict:
                 path.unlink()
                 report["removed_bytes"] += size
             manager._jobs.pop(job_id, None)
+            manager._result_media.pop(job_id, None)
             report["removed_jobs"] += 1
         except (OSError, ValueError):
             report["skipped"] += 1

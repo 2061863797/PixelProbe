@@ -172,6 +172,8 @@ class JobManager:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._jobs: dict[str, Job] = {}
+        # 领取结果时关联本次进程内的媒体引用，不把源路径写入公开任务记录。
+        self._result_media: dict[str, str] = {}
         self._outstanding = 0
         self._allocated_memory_bytes = 0
         self._allocated_temporary_bytes = 0
@@ -236,6 +238,17 @@ class JobManager:
     def _persist(self, job: Job) -> None:
         if job.persistent:
             self._write_json(self._record_path(job.job_id), job.public())
+            if job.finished_at:
+                # 终态提交成功后由磁盘接管查询。提交失败时仍需保留内存中的错误状态。
+                with self._lock:
+                    media = job.payload.get("media_path")
+                    if job.result_ready and isinstance(media, str):
+                        self._result_media[job.job_id] = media
+                    self._jobs.pop(job.job_id, None)
+
+    def result_media(self, job_id: str) -> str | None:
+        with self._lock:
+            return self._result_media.get(job_id)
 
     def _recover_and_clean(self) -> None:
         assert self._root is not None
@@ -487,7 +500,8 @@ class JobManager:
                         )
                         job.result = None
                         job.result_ready = False
-            return job.result
+            # Future 同样会保留返回值，持久任务只通过 result() 从磁盘领取。
+            return None if job.persistent else job.result
         except (OSError, TypeError, ValueError) as exc:
             self._set_error(
                 job, status="failed", code="MCP_STATE_COMMIT_FAILED",
@@ -516,6 +530,8 @@ class JobManager:
                         action="检查 Artifact 目录权限和磁盘空间后重试", exception=exc,
                     )
                 finally:
+                    if job.persistent:
+                        job.result = None
                     if job.resource_reserved:
                         self._allocated_memory_bytes -= job.required_memory_bytes
                         self._allocated_temporary_bytes -= job.required_temporary_bytes

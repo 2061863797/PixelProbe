@@ -61,6 +61,24 @@ def test_persistent_result_and_restart_recovery(tmp_path, monkeypatch):
     restarted.shutdown(wait=True)
 
 
+def test_persistent_images_released_after_commit_and_readable_again(tmp_path, monkeypatch):
+    manager = JobManager(_config(tmp_path))
+    monkeypatch.setattr(manager, "_run_with_memory_retry",
+                        lambda job: ({"ok": True}, [("image", bytes(65536))]))
+    try:
+        for _ in range(12):
+            job = manager.submit("capability", {"media_path": "sample.png"},
+                                 timeout_seconds=5, persistent=True)
+            assert job.future.result(5) is None
+            assert job.result is None and job.job_id not in manager._jobs
+            assert manager.result_media(job.job_id) == "sample.png"
+            assert "media_path" not in manager.get(job.job_id)
+            for _ in range(2):
+                assert manager.result(job.job_id) == ({"ok": True}, [("image", bytes(65536))])
+    finally:
+        manager.shutdown(wait=True)
+
+
 def test_cancel_running_job_is_idempotent(tmp_path, monkeypatch):
     import pixelprobe_mcp.jobs as jobs
     def execute(_config, _operation, _payload, *, cancel_event, **_kwargs):

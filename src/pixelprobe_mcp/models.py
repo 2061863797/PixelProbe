@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 
 class StrictModel(BaseModel):
@@ -104,6 +104,8 @@ class Pagination(BaseModel):
 class ToolEnvelope(BaseModel):
     """所有结构化 MCP 工具共用的稳定响应包。"""
 
+    # 仅随工作进程 IPC 传输，不进入公开响应、任务记录或结果文件。
+    _ref_identity: Any = PrivateAttr(default=None)
     success: Literal[True] = True
     data: dict[str, Any]
     warnings: list[str] = Field(default_factory=list)

@@ -112,7 +112,8 @@ class _Parser:
             known = "、".join(sorted(self.refs)) or "无"
             raise _fail(
                 self.text, position,
-                f"找不到引用 @{name}（可用引用：{known}；用 --ref-file 提供引用表）",
+                f"找不到引用 @{name}（可能已过期或媒体已变化；可用引用：{known}；"
+                "请用 MCP 的 refs 参数或命令行 --ref-file 提供引用表）",
             )
         if self.depth >= MAX_REFERENCE_DEPTH:
             raise _fail(self.text, position, f"引用 @{name} 嵌套过深（可能循环引用）")

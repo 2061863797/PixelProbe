@@ -363,6 +363,8 @@ class PixelProbeService:
             data=data, warnings=warnings, pagination=pagination,
             next_actions=self._next_actions(item, media, outcome),
         )
+        if outcome.refs and identities:
+            response._ref_identity = identities[0]
         return _ensure_response_size(response), images
 
     @staticmethod

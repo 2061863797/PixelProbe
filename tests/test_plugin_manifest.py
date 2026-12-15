@@ -22,10 +22,11 @@ def _servers() -> dict[str, dict]:
 
 
 def test_manifests_share_name_version_and_metadata() -> None:
+    from pixelprobe.version import __version__
     manifests = [_json(PLUGIN / ".claude-plugin" / "plugin.json"), _json(PLUGIN / "plugin.json"),
                  _json(PLUGIN / ".codex-plugin" / "plugin.json")]
     assert {m["name"] for m in manifests} == {"pixelprobe"}
-    assert len({m["version"] for m in manifests}) == 1
+    assert {m["version"] for m in manifests} == {__version__}
     assert {m["license"] for m in manifests} == {"Apache-2.0"}
     assert len({m["description"] for m in manifests}) == 1
 

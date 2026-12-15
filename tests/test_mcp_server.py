@@ -615,7 +615,9 @@ async def test_mcp_stdio_transport_handshake(tmp_path: Path) -> None:
     )
     async with stdio_client(parameters) as (reader, writer):
         async with ClientSession(reader, writer) as session:
-            await session.initialize()
+            from pixelprobe.version import __version__
+            initialized = await session.initialize()
+            assert initialized.serverInfo.version == __version__
             tools = await session.list_tools()
             assert {tool.name for tool in tools.tools} == TOOLS
             capabilities = await session.call_tool("pixelprobe_system", {})

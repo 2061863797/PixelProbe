@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
@@ -9,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pixelprobe_mcp.config import _is_reparse_point
+from pixelprobe_mcp.resource_plan import CONTROL_BYTES
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _TERMINAL = {"succeeded", "failed", "cancelled", "timeout", "interrupted"}
@@ -20,8 +22,30 @@ _LEGACY_OPERATIONS = {
 }
 
 
+def is_expired(record: dict, cutoff: float) -> bool:
+    """查询和维护共用完成时间边界，不按最后访问时间延长任务寿命。"""
+    finished = datetime.fromisoformat(record["finished_at"].replace("Z", "+00:00"))
+    if finished.tzinfo is None:
+        raise ValueError("终态时间缺少时区")
+    return finished.timestamp() < cutoff
+
+
 def _plain(path: Path) -> bool:
     return not path.is_symlink() and not _is_reparse_point(path)
+
+
+def read_job_file(path: Path, remaining: int = CONTROL_BYTES) -> bytes:
+    """恢复、维护与领取共用写入时的预算，在已打开的文件上核对长度。"""
+    if not _plain(path):
+        raise ValueError("任务文件不能是链接")
+    with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size > remaining:
+            raise ValueError("任务文件超出持久化预算")
+        data = handle.read(size + 1)
+    if len(data) != size:
+        raise ValueError("读取期间文件大小改变")
+    return data
 
 
 def _tree_size(root: Path, *, older_than: float | None = None) -> int:
@@ -54,7 +78,7 @@ def maintain(manager, *, dry_run: bool = True) -> dict:
               "managed_bytes": 0, "orphan_checkpoints": 0,
               "unidentified_checkpoints": 0}
     # 含正在回收的进程时也阻止清理，不能仅检查任务终态。
-    if manager._outstanding or manager._other_storage_owner():
+    if manager._outstanding or manager._readers or manager._other_storage_owner():
         report["blocked"] = True
         return report
     records, expired = {}, set()
@@ -67,9 +91,7 @@ def maintain(manager, *, dry_run: bool = True) -> dict:
         if path.suffix != ".json" or not _ID.fullmatch(path.stem):
             continue
         try:
-            if not _plain(path):
-                raise ValueError("记录是链接")
-            record = json.loads(path.read_text("utf-8"))
+            record = json.loads(read_job_file(path))
             if not isinstance(record, dict) or record.get("job_id") != path.stem:
                 raise ValueError("记录无效")
             status = record.get("status")
@@ -84,16 +106,14 @@ def maintain(manager, *, dry_run: bool = True) -> dict:
             finished_value = record.get("finished_at")
             if not isinstance(finished_value, str):
                 raise ValueError("终态时间无效")
-            finished = datetime.fromisoformat(finished_value.replace("Z", "+00:00"))
-            if finished.tzinfo is None:
-                raise ValueError("终态时间缺少时区")
+            stale = is_expired(record, cutoff)
             checkpoint = record.get("checkpoint_id")
             if checkpoint is not None and not _ID.fullmatch(checkpoint):
                 raise ValueError("checkpoint ID 无效")
             records[path.stem] = record
-            if finished.timestamp() < cutoff:
+            if stale:
                 expired.add(path.stem)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
             uncertain = True
             report["skipped"] += 1
     # 无法解析记录时不能确定缓存引用，不推测哪些缓存已经无主。
@@ -197,7 +217,7 @@ def maintain(manager, *, dry_run: bool = True) -> dict:
                 path.unlink()
                 report["removed_bytes"] += size
             manager._jobs.pop(job_id, None)
-            manager._result_media.pop(job_id, None)
+            manager._mark_expired(job_id)
             report["removed_jobs"] += 1
         except (OSError, ValueError):
             report["skipped"] += 1

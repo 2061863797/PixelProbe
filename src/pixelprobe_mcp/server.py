@@ -12,14 +12,20 @@ import base64
 import json
 import os
 import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import ValidationError
 
-from pixelprobe_mcp.config import ServerConfig
+from pixelprobe.models.errors import MediaNotFoundError
+from pixelprobe_mcp import __version__
+from pixelprobe_mcp.config import FileIdentity, ServerConfig
 from pixelprobe_mcp.models import (
     ArtifactReadInput,
     BundleListInput,
@@ -45,9 +51,22 @@ MCP_GENERATE_TIMEOUT_SECONDS = 120.0
 MCP_INDEX_TIMEOUT_SECONDS = 1800.0
 SERVICE = PixelProbeService(ServerConfig.from_environment())
 _JOB_MANAGER: Any = None
-_REFS: dict[str, dict[str, str]] = {}
+
+
+@dataclass
+class _References:
+    identity: FileIdentity | None
+    entries: dict[str, tuple[str, float]]
+    touched: float
+
+
+_REFS: OrderedDict[str, _References] = OrderedDict()
 _REFS_LOCK = threading.Lock()
 _MAX_REFS_PER_MEDIA = 2000
+# 允许 1024 个近期媒体，各自平均 64 个编号；密集结果另受总编号数约束。
+_MAX_MEDIA = 1024
+_MAX_TOTAL_REFS = 65536
+_ref_count = 0
 
 
 def _job_manager():
@@ -70,6 +89,8 @@ mcp = FastMCP(
     ),
     json_response=True,
 )
+# FastMCP 默认对外报告 SDK 版本。
+mcp._mcp_server.version = __version__
 
 
 # ---------------- 结果编号 ----------------
@@ -77,26 +98,64 @@ mcp = FastMCP(
 def _media_key(media_path: str | None) -> str | None:
     if not media_path:
         return None
-    return os.path.normcase(os.path.abspath(media_path))
+    return os.path.normcase(os.path.abspath(os.path.expanduser(media_path.strip())))
+
+
+def _prune_refs(now: float) -> None:
+    global _ref_count
+    cutoff = now - SERVICE.config.job_retention_days * 86400
+    while _REFS and (len(_REFS) > _MAX_MEDIA or _ref_count > _MAX_TOTAL_REFS
+                     or next(iter(_REFS.values())).touched < cutoff):
+        _, old = _REFS.popitem(last=False)
+        _ref_count -= len(old.entries)
 
 
 def _refs_for(media_path: str | None, extra: dict[str, str] | None) -> dict[str, str]:
     key = _media_key(media_path)
+    stored = {}
     with _REFS_LOCK:
-        stored = dict(_REFS.get(key, {})) if key else {}
+        now = time.time()
+        _prune_refs(now)
+        table = _REFS.get(key) if key else None
+        if table:
+            table.touched = now
+            _REFS.move_to_end(key)
+            # 交给排队中任务的是快照，缓存的淘汰和后续同名编号不影响已提交任务。
+            stored = {name: value for name, (value, end) in table.entries.items() if end >= now}
+    if table and table.identity and stored:
+        try:
+            if SERVICE.config.resolve_file_identity(media_path.strip()) != table.identity:
+                stored.clear()
+        except (OSError, ValueError, MediaNotFoundError):
+            stored.clear()
     stored.update(extra or {})
     return stored
 
 
-def _remember_refs(media_path: str | None, refs: dict[str, str] | None) -> None:
+def _remember_refs(media_path: str | None, refs: dict[str, str] | None,
+                   identity: FileIdentity | None = None, expires: float | None = None) -> None:
+    global _ref_count
     key = _media_key(media_path)
     if not key or not refs:
         return
     with _REFS_LOCK:
-        table = _REFS.setdefault(key, {})
-        table.update(refs)
-        while len(table) > _MAX_REFS_PER_MEDIA:
-            table.pop(next(iter(table)))
+        now = time.time()
+        _prune_refs(now)
+        previous = _REFS.pop(key, None)
+        entries = {}
+        if previous:
+            _ref_count -= len(previous.entries)
+            if previous.identity == identity:
+                entries = previous.entries
+        deadline = expires if expires is not None else now + SERVICE.config.job_retention_days * 86400
+        for name, address in refs.items():
+            entries.pop(name, None)
+            entries[name] = (address, deadline)
+            if len(entries) > _MAX_REFS_PER_MEDIA:
+                entries.pop(next(iter(entries)))
+        _REFS[key] = _References(identity, entries, now)
+        _ref_count += len(entries)
+        _prune_refs(now)
 
 
 # ---------------- 统一调用 ----------------
@@ -144,7 +203,7 @@ async def _submit(operation: str, payload: dict[str, Any], *, timeout: float, wa
         result = await manager.wait(job)
     except (QueueFullError, ResourceBudgetExceededError, WorkerError) as exc:
         raise ToolError(str(exc)) from exc
-    except (OSError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise ToolError("MCP_WORKER_FAILED：无法启动或回收媒体工作进程") from exc
     envelope, images = manager.split_result(result)
     return envelope, images
@@ -157,7 +216,10 @@ async def _capability(
 ) -> CallToolResult:
     payload = {
         "capability": capability, "media_path": media_path, "at": at,
-        "options": options or {}, "refs": _refs_for(media_path, refs),
+        "options": options or {}, "refs": (
+            await anyio.to_thread.run_sync(_refs_for, media_path, refs)
+            if at and "@" in at else refs or {}
+        ),
         **{key: value for key, value in extra.items() if value is not None},
     }
     try:
@@ -170,7 +232,7 @@ async def _capability(
     if isinstance(outcome, CallToolResult):
         return outcome
     envelope, images = outcome
-    _remember_refs(media_path, envelope.data.get("refs"))
+    _remember_refs(media_path, envelope.data.get("refs"), envelope._ref_identity)
     return _tool_result(envelope, images)
 
 
@@ -468,7 +530,7 @@ async def pixelprobe_index(
 async def pixelprobe_job(
     action: Literal["get", "cancel", "result"], job_id: str | None = None,
 ) -> Annotated[CallToolResult, ToolEnvelope]:
-    from pixelprobe_mcp.jobs import Job, JobNotFoundError
+    from pixelprobe_mcp.jobs import JobNotFoundError
     from pixelprobe_mcp.worker import WorkerError
     # 设为可选只为给出可读错误：缺参数时框架会直接抛出 pydantic 原文
     if not job_id:
@@ -478,25 +540,31 @@ async def pixelprobe_job(
     try:
         job_id = JobIdInput(job_id=job_id).job_id
         manager = _job_manager()
-        if action == "cancel":
-            return _tool_result(ToolEnvelope(data=manager.cancel(job_id)), [])
-        if action == "get":
-            value = manager.get(job_id)
-            return _tool_result(ToolEnvelope(
-                data=value.public() if isinstance(value, Job) else value,
-            ), [])
-        result, images = manager.result(job_id)
+        if action in {"get", "cancel"}:
+            lookup = manager.cancel if action == "cancel" else manager.status
+            record = await anyio.to_thread.run_sync(lookup, job_id)
+            return _tool_result(ToolEnvelope(data=record), [])
+        value, media = await anyio.to_thread.run_sync(manager.claim, job_id)
+        result, images = manager.split_result(value)
     except (ValidationError, JobNotFoundError) as exc:
         raise ToolError("MCP_JOB_NOT_FOUND：任务不存在或 ID 无效") from exc
     except WorkerError as exc:
         raise ToolError(str(exc)) from exc
-    if isinstance(result, dict):
-        data = result.get("data", {})
-        payload = manager.get(job_id)
-        record = payload.public() if isinstance(payload, Job) else payload
-        if isinstance(data, dict) and record.get("operation") == "capability":
-            _remember_refs(manager.result_media(job_id), data.get("refs"))
-    return _tool_result(result, images)
+    except (OSError, ValueError) as exc:
+        raise ToolError("MCP_STORAGE_UNAVAILABLE：无法访问任务存储") from exc
+    try:
+        envelope = ToolEnvelope.model_validate(result)
+        refs = envelope.data.get("refs")
+        if refs is not None and (not isinstance(refs, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in refs.items()
+        )):
+            raise ValueError
+        reply = _tool_result(result, images)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ToolError("MCP_RESULT_INVALID：结果格式损坏，请重新提交任务") from exc
+    if media:
+        _remember_refs(media.path, refs, media.identity, media.expires)
+    return reply
 
 
 @mcp.tool(
@@ -516,10 +584,10 @@ async def pixelprobe_system(
     if action == "capabilities":
         return _tool_result(SERVICE.capabilities(), [])
     if action == "storage":
-        import anyio
         try:
+            manager = _job_manager()
             report = await anyio.to_thread.run_sync(
-                lambda: _job_manager().maintain_storage(dry_run=dry_run),
+                lambda: manager.maintain_storage(dry_run=dry_run),
             )
         except (OSError, ValueError) as exc:
             raise ToolError("MCP_STORAGE_UNAVAILABLE：无法安全检查任务存储") from exc

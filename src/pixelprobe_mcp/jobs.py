@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 import re
+from collections import OrderedDict
+from contextlib import contextmanager
 from hashlib import sha256
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -17,11 +19,12 @@ from typing import Any
 import anyio
 from pydantic import BaseModel
 
-from pixelprobe_mcp.config import ServerConfig, PathAccessError, _is_reparse_point
+from pixelprobe_mcp.config import FileIdentity, ServerConfig, PathAccessError, _is_reparse_point
+from pixelprobe_mcp.maintenance import is_expired, read_job_file
 from pixelprobe_mcp.diagnostics import actionable_error, record_diagnostic
 from pixelprobe_mcp.models import ToolEnvelope
 from pixelprobe.utils.resource_budget import system_available_memory_bytes, system_low_memory_bytes
-from pixelprobe_mcp.resource_plan import LIGHT_CAPABILITIES, RUNTIME_BYTES
+from pixelprobe_mcp.resource_plan import CONTROL_BYTES, LIGHT_CAPABILITIES, RUNTIME_BYTES
 from pixelprobe_mcp.worker import PLAN_EXCEEDS_TOTAL, WorkerError, run_operation_sync
 
 
@@ -39,6 +42,26 @@ class JobNotFoundError(KeyError):
 
 
 MIB = 1024 * 1024
+# 维护最多扫描 10000 项，成功任务至少两个文件。4096 覆盖同量级工作集，
+# 留出图片和租约空间。淘汰仅影响自动引用，不影响结果领取。
+MAX_RESULT_MEDIA = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class MediaRef:
+    path: str
+    identity: FileIdentity | None
+    expires: float
+
+
+def _expired_error() -> WorkerError:
+    return WorkerError("MCP_JOB_EXPIRED：任务已超过保留期，请重新提交")
+
+
+def _storage_error() -> WorkerError:
+    return WorkerError("MCP_STORAGE_UNAVAILABLE：无法访问任务存储，请检查权限和磁盘状态")
+
+
 OPERATION_DEFAULT_RESOURCES: dict[str, tuple[int, int]] = {
     "list_artifacts": (32 * MIB, 0),
     "read_artifact": (64 * MIB, 0),
@@ -135,6 +158,7 @@ class Job:
     diagnostic_id: str | None = None
     result: Any = None
     result_ready: bool = False
+    result_sha256: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     future: Future | None = None
     queued_at: float = field(default_factory=time.monotonic)
@@ -173,7 +197,9 @@ class JobManager:
         self._condition = threading.Condition(self._lock)
         self._jobs: dict[str, Job] = {}
         # 领取结果时关联本次进程内的媒体引用，不把源路径写入公开任务记录。
-        self._result_media: dict[str, str] = {}
+        self._result_media: OrderedDict[str, MediaRef] = OrderedDict()
+        self._expired: OrderedDict[str, float] = OrderedDict()
+        self._readers = 0
         self._outstanding = 0
         self._allocated_memory_bytes = 0
         self._allocated_temporary_bytes = 0
@@ -211,7 +237,7 @@ class JobManager:
             raise JobNotFoundError(job_id)
         return self._ensure_store() / f"{job_id}.json"
 
-    def _write_json(self, target: Path, value: dict[str, Any]) -> None:
+    def _write_json(self, target: Path, value: dict[str, Any]) -> str:
         temporary = target.with_suffix(f".tmp-{uuid.uuid4().hex}")
         data = (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         self._check_record_write(target, temporary, len(data))
@@ -221,12 +247,12 @@ class JobManager:
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary, target)
+            return sha256(data).hexdigest()
         finally:
             temporary.unlink(missing_ok=True)
 
     def _check_record_write(self, target: Path, temporary: Path, size: int) -> None:
         from pixelprobe.utils.resource_budget import ResourceBudget
-        from pixelprobe_mcp.resource_plan import CONTROL_BYTES
         budget = ResourceBudget(self.config.total_memory_bytes,
                                 min(CONTROL_BYTES, self.config.total_temporary_bytes))
         identity = target.name.split(".")[0]
@@ -237,18 +263,52 @@ class JobManager:
 
     def _persist(self, job: Job) -> None:
         if job.persistent:
-            self._write_json(self._record_path(job.job_id), job.public())
+            record = job.public()
+            if job.result_ready and job.result_sha256:
+                record["result_sha256"] = job.result_sha256
+            self._write_json(self._record_path(job.job_id), record)
             if job.finished_at:
                 # 终态提交成功后由磁盘接管查询。提交失败时仍需保留内存中的错误状态。
                 with self._lock:
                     media = job.payload.get("media_path")
                     if job.result_ready and isinstance(media, str):
-                        self._result_media[job.job_id] = media
+                        envelope, _ = self.split_result(job.result)
+                        identity = envelope._ref_identity if isinstance(envelope, ToolEnvelope) else None
+                        deadline = datetime.fromisoformat(job.finished_at).timestamp() + (
+                            self.config.job_retention_days * 86400
+                        )
+                        self._prune_media()
+                        self._result_media[job.job_id] = MediaRef(media, identity, deadline)
+                        if len(self._result_media) > MAX_RESULT_MEDIA:
+                            self._result_media.popitem(last=False)
                     self._jobs.pop(job.job_id, None)
+
+    def _mark_expired(self, job_id: str) -> None:
+        # 只保留近期清理的 ID，进程重启后已删除的任务与未知 ID 无法区分。
+        self._result_media.pop(job_id, None)
+        self._expired[job_id] = time.time() + self.config.job_retention_days * 86400
+        if len(self._expired) > MAX_RESULT_MEDIA:
+            self._expired.popitem(last=False)
+
+    def _prune_media(self) -> None:
+        now = time.time()
+        while self._result_media and next(iter(self._result_media.values())).expires < now:
+            self._result_media.popitem(last=False)
+        while self._expired and next(iter(self._expired.values())) < now:
+            self._expired.popitem(last=False)
+
+    def _media_ref(self, job_id: str) -> MediaRef | None:
+        self._prune_media()
+        ref = self._result_media.pop(job_id, None)
+        if ref and ref.expires >= time.time():
+            self._result_media[job_id] = ref
+            return ref
+        return None
 
     def result_media(self, job_id: str) -> str | None:
         with self._lock:
-            return self._result_media.get(job_id)
+            ref = self._media_ref(job_id)
+            return ref.path if ref else None
 
     def _recover_and_clean(self) -> None:
         assert self._root is not None
@@ -257,16 +317,14 @@ class JobManager:
         for path in self._root.glob("*.json"):
             if re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
                 continue
-            if path.is_symlink() or _is_reparse_point(path):
-                continue
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
+                value = json.loads(read_job_file(path))
                 if not isinstance(value, dict) or value.get("job_id") != path.stem:
                     continue
                 if value.get("status") in {"queued", "running"}:
                     value.update(status="interrupted", finished_at=_now(), result_ready=False)
                     self._write_json(path, value)
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 continue
 
     def _other_storage_owner(self) -> bool:
@@ -283,7 +341,7 @@ class JobManager:
         return False
 
     def _release_storage_owner(self) -> None:
-        if self._closed and self._outstanding == 0 and self._owner_lease is not None:
+        if self._closed and not self._outstanding and not self._readers and self._owner_lease is not None:
             self._owner_lease.close()
             self._owner_lease = None
 
@@ -590,8 +648,10 @@ class JobManager:
                 os.replace(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
-        self._write_json(root / f"{job.job_id}.result.json", {
+        job.result_sha256 = self._write_json(root / f"{job.job_id}.result.json", {
             "result": result,
+            "paired": isinstance(job.result, tuple) and len(job.result) == 2
+                      and isinstance(job.result[1], list),
             "images": [
                 {"name": name, "sha256": sha256(image).hexdigest()} for name, image in images
             ],
@@ -602,35 +662,98 @@ class JobManager:
             while True:
                 with self._lock:
                     if job.future is None or job.future.done():
-                        if job.status == "succeeded":
+                        if job.status != "succeeded":
+                            raise WorkerError(job.error or f"MCP_{job.status.upper()}：任务未完成")
+                        if not job.persistent:
                             return job.result
-                        raise WorkerError(job.error or f"MCP_{job.status.upper()}：任务未完成")
+                        break
                 await anyio.sleep(0.01)
+            # Future 完成时终态已经提交；不要在事件循环或调度锁中读取大文件。
+            try:
+                value, _ = await anyio.to_thread.run_sync(self.claim, job.job_id, abandon_on_cancel=True)
+            except JobNotFoundError as exc:
+                raise WorkerError("MCP_JOB_NOT_FOUND：任务记录已不存在") from exc
+            return value
         except anyio.get_cancelled_exc_class():
-            self.cancel(job.job_id)
+            if not job.persistent:
+                self.cancel(job.job_id)
             raise
         finally:
             if not job.persistent:
                 with self._lock:
                     self._jobs.pop(job.job_id, None)
 
+    @contextmanager
+    def _reading(self):
+        # 与维护的准入检查共用锁，磁盘读取、解析和哈希校验在锁外并行。
+        with self._lock:
+            self._readers += 1
+        try:
+            yield
+        except (OSError, PathAccessError) as exc:
+            raise _storage_error() from exc
+        finally:
+            with self._lock:
+                self._readers -= 1
+                self._release_storage_owner()
+
     def get(self, job_id: str) -> Job | dict[str, Any]:
+        with self._reading():
+            value = self._get(job_id)
+            if isinstance(value, dict):
+                value.pop("result_sha256", None)
+            return value
+
+    def status(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                return job.public()
+        value = self.get(job_id)
+        return value.public() if isinstance(value, Job) else value
+
+    def _get(self, job_id: str) -> Job | dict[str, Any]:
         with self._lock:
             if job_id in self._jobs:
                 return self._jobs[job_id]
         path = self._record_path(job_id)
-        if not path.is_file():
-            raise JobNotFoundError(job_id)
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            record = json.loads(read_job_file(path))
+            if (not isinstance(record, dict) or record.get("job_id") != job_id
+                    or not isinstance(record.get("operation"), str)
+                    or not isinstance(record.get("result_ready"), bool)
+                    or record.get("status") not in {
+                        "queued", "running", "failed", "timeout", "cancelled", "interrupted", "succeeded"
+                    }):
+                raise ValueError
+            if record["result_ready"] != (record["status"] == "succeeded"):
+                raise ValueError
+            if record["status"] not in {"queued", "running"}:
+                if not isinstance(record.get("finished_at"), str):
+                    raise ValueError
+                if is_expired(record, time.time() - self.config.job_retention_days * 86400):
+                    with self._lock:
+                        self._result_media.pop(job_id, None)
+                    raise _expired_error()
+            return record
+        except FileNotFoundError as exc:
+            with self._lock:
+                self._result_media.pop(job_id, None)
+                self._prune_media()
+                if job_id in self._expired:
+                    raise _expired_error() from exc
+            raise JobNotFoundError(job_id) from exc
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise WorkerError("MCP_JOB_INVALID：任务记录损坏，请重新提交") from exc
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self._lock:
-            return self._cancel(job_id)
+            if job_id in self._jobs:
+                return self._cancel(job_id)
+        return self.status(job_id)
 
     def _cancel(self, job_id: str) -> dict[str, Any]:
-        value = self.get(job_id)
-        if isinstance(value, dict):
-            return value
+        value = self._jobs[job_id]
         if value.status in {"queued", "running"}:
             value.cancel_event.set()
             self._condition.notify_all()
@@ -638,8 +761,7 @@ class JobManager:
                 if value.queue_timer is not None:
                     value.queue_timer.cancel()
                 value.status, value.finished_at = "cancelled", _now()
-                with self._lock:
-                    self._outstanding -= 1
+                self._outstanding -= 1
                 self._persist(value)
         return value.public()
 
@@ -651,13 +773,21 @@ class JobManager:
             with StorageLease(root / ".maintenance.lock"):
                 return maintain(self, dry_run=dry_run)
 
-    def result(self, job_id: str) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
-        with self._lock:
-            return self._result(job_id)
+    def result(self, job_id: str) -> tuple[Any, list[tuple[str, bytes]]]:
+        value, _ = self.claim(job_id)
+        return self.split_result(value)
 
-    def _result(self, job_id: str) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
-        value = self.get(job_id)
-        public = value.public() if isinstance(value, Job) else value
+    def claim(self, job_id: str) -> tuple[Any, MediaRef | None]:
+        """同一读操作内快照任务和媒体关联，结果仅由本次调用持有。"""
+        with self._reading():
+            value = self._get(job_id)
+            with self._lock:
+                public = value.public() if isinstance(value, Job) else value
+                media = self._media_ref(job_id) if public["operation"] == "capability" else None
+            return self._result(public, value), media
+
+    def _result(self, public: dict[str, Any], value: Job | dict[str, Any]) -> Any:
+        job_id = public["job_id"]
         if public["status"] != "succeeded" or not public["result_ready"]:
             status = public["status"]
             if status in {"queued", "running"}:
@@ -673,23 +803,36 @@ class JobManager:
             if isinstance(result, BaseModel):
                 result = result.model_dump(mode="json")
             return result, images
-        root = self._ensure_store()
+        root = self._root
+        assert root is not None
         result_path = root / f"{job_id}.result.json"
         try:
-            if result_path.is_symlink() or _is_reparse_point(result_path):
-                raise ValueError("结果文件不能是链接")
-            stored = json.loads(result_path.read_text(encoding="utf-8"))
+            raw = read_job_file(result_path)
+            digest = value.result_sha256 if isinstance(value, Job) else value.get("result_sha256")
+            if digest is not None and sha256(raw).hexdigest() != digest:
+                raise ValueError("结果摘要不符")
+            remaining = CONTROL_BYTES - len(raw)
+            stored = json.loads(raw)
+            if (not isinstance(stored, dict) or "result" not in stored
+                    or not isinstance(stored.get("images"), list)
+                    or not isinstance(stored.get("paired", True), bool)):
+                raise ValueError
             images: list[tuple[str, bytes]] = []
-            for number, record in enumerate(stored.get("images", [])):
+            for number, record in enumerate(stored["images"]):
+                if not isinstance(record, dict) or not isinstance(record["name"], str):
+                    raise ValueError
                 path = root / f"{job_id}.{number}.png"
-                if path.is_symlink() or _is_reparse_point(path):
-                    raise ValueError("结果文件不能是链接")
-                image = path.read_bytes()
+                image = read_job_file(path, remaining)
+                remaining -= len(image)
                 if sha256(image).hexdigest() != record["sha256"]:
                     raise ValueError("图片结果校验失败")
-                images.append((str(record["name"]), image))
-            return stored["result"], images
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+                images.append((record["name"], image))
+            if stored.get("paired", bool(images)):
+                return stored["result"], images
+            if images:
+                raise ValueError
+            return stored["result"]
+        except (FileNotFoundError, ValueError, KeyError, TypeError, RecursionError) as exc:
             raise WorkerError("MCP_RESULT_INVALID：结果缺失或损坏，请重新提交任务") from exc
 
     def shutdown(self, *, wait: bool = False) -> None:

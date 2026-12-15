@@ -25,7 +25,7 @@ description: Use when a task needs exact facts about a local image or video — 
 
 - 时间：`f=120`、`f=100..200`、`t=3.5s`、`t=12s..15s`、`f=0,15`（两帧）、`step=5`
 - 位置：`point(520,340)`、`rect(x,y,w,h)`、`cell(C4)`、`cell(B2:C3)`、`row(120)`、`col(40)`、`grid(x,y,w,h step=4)`
-- 引用：上一步返回的 `refs` 可写成 `@event1`、`@match2`、`@seg3`、`@track_end`，服务器按媒体记住
+- 引用：上一步返回的 `refs` 可写成 `@event1`、`@match2`、`@seg3`、`@track_end`。2.1.3 按媒体限量缓存编号。重连或编号失效时，确认媒体未变后将上一步的 `data.refs` 传给下一次调用的 `refs` 参数。媒体已变则重新定位。
 - 组合：`"t=12s..15s rect(400,200,200,150)"`、`"@event1 cell(C4)"`
 
 坐标原点在左上角，x 向右、y 向下，单位是原始像素；帧号从 0 开始；范围都是闭区间。
@@ -34,7 +34,7 @@ description: Use when a task needs exact facts about a local image or video — 
 
 - 超过约 3600 帧的视频先 `pixelprobe_index action=build wait=false`，用 `pixelprobe_job` 查询；
   建好后整帧条件的 find、changes、scan 直接查表。
-- 任何工具都可传 `wait=false` 立即返回 `job_id`；`pixelprobe_job action=get/cancel/result`。
+- 媒体任务可传 `wait=false` 立即返回 `job_id`。用 `pixelprobe_job action=get` 查询，成功后用 `action=result` 领取，主动取消用 `action=cancel`。默认保留 7 天，过期后重新提交。
 - 不确定某能力接受什么写法时调 `pixelprobe_system`（action=capabilities）。
 
 ## 汇报
